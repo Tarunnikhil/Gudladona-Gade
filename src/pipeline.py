@@ -3,8 +3,8 @@ import os
 import json
 import yaml
 import importlib.util
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
-# Add project root to sys.path for any future direct imports
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
@@ -64,6 +64,65 @@ def run_pipeline(job_description: str, username: str) -> dict:
     }
 
 
+def find_and_match_jobs(username: str) -> dict:
+    from src.job_search import search_jobs
+
+    profile = load_profile(username)
+    print(f"[pipeline] Loaded profile for '{username}'")
+
+    jobs = search_jobs(profile)
+    total_searched = len(jobs)
+    print(f"[pipeline] Scoring {total_searched} jobs...")
+
+    def score_one(job):
+        try:
+            description = job.get("description") or f"{job['title']} at {job['company']} ({job['location']})"
+            result = score_job(description, profile)
+            return job, result
+        except Exception as e:
+            print(f"[pipeline] Score failed: {job.get('title')} at {job.get('company')}: {e}")
+            return job, None
+
+    scored = []
+    with ThreadPoolExecutor(max_workers=10) as ex:
+        futs = [ex.submit(score_one, job) for job in jobs]
+        for fut in as_completed(futs):
+            job, score_result = fut.result()
+            if score_result and score_result.get("score", 0) >= 55:
+                scored.append({
+                    "job": job,
+                    "score": score_result["score"],
+                    "category": score_result.get("category", ""),
+                    "reasoning": score_result.get("reasoning", ""),
+                    "skill_gaps": score_result.get("skill_gaps", []),
+                    "tailored_resume": None,
+                })
+
+    scored.sort(key=lambda x: x["score"], reverse=True)
+    top = scored[:10]
+    jobs_above_threshold = len(scored)
+
+    print(f"[pipeline] {jobs_above_threshold} jobs above threshold — tailoring top {len(top)}")
+
+    def tailor_one(entry):
+        job = entry["job"]
+        try:
+            description = job.get("description") or f"{job['title']} at {job['company']} ({job['location']})"
+            entry["tailored_resume"] = tailor_resume(description, profile)
+        except Exception as e:
+            print(f"[pipeline] Tailor failed: {job.get('title')} at {job.get('company')}: {e}")
+        return entry
+
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        top = list(ex.map(tailor_one, top))
+
+    return {
+        "total_jobs_searched": total_searched,
+        "jobs_above_threshold": jobs_above_threshold,
+        "matches": top,
+    }
+
+
 if __name__ == "__main__":
     stripe_jd = """
 Software Engineer, Payments Platform
@@ -97,7 +156,6 @@ Compensation: $170,000 – $220,000 base salary + equity + benefits
 Work authorization: We are unable to sponsor or take over sponsorship of an employment visa at this time. Applicants must be authorized to work in the United States.
 """
 
-    # Hardcoded fallback profile used when profiles/test_user/profile.yaml doesn't exist
     FALLBACK_PROFILE = {
         "name": "Nikhil Gudladona",
         "visa_status": "F1 (no OPT active)",
@@ -140,13 +198,10 @@ Work authorization: We are unable to sponsor or take over sponsorship of an empl
 
     username = "test_user"
 
-    # Monkey-patch load_profile for the test_user fallback so the rest of
-    # run_pipeline works unchanged
     profile_path = os.path.join(PROJECT_ROOT, "profiles", username, "profile.yaml")
     if not os.path.exists(profile_path):
         print(f"[pipeline] profiles/{username}/profile.yaml not found — using hardcoded fallback profile")
 
-        # Temporarily override load_profile in this module's scope
         def load_profile(u):  # noqa: F811
             return FALLBACK_PROFILE
 
